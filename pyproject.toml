@@ -17,4 +17,8 @@ dependencies = [
 anim-pixelizer = "cli:main"
 
 [tool.setuptools]
-py-modules = ["cli", "fixer", "llm", "postprocess", "review", "preprocess"]
+py-modules = ["cli", "fixer", "postprocess", "review"]
+packages = ["preprocess", "llm"]
+
+[tool.setuptools.package-dir]
+"" = "src"

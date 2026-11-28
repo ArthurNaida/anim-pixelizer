@@ -1,0 +1,8 @@
+Generate a clean pixel-art sprite sheet on a strictly solid pure white (#FFFFFF) background.
+Layout: a strict {columns}x{rows} grid containing exactly {frame_count} animation frames arranged left-to-right, top-to-bottom.
+Target sprite resolution per cell: {sprite_width}x{sprite_height} pixels (sheet canvas size: {sheet_width}x{sheet_height}).
+Keep character proportions, silhouette, and key visual details consistent across all {frame_count} frames.
+Use crisp pixel-art edges without anti-aliasing, gradients, shadows on the background, extra text, or borders.
+{palette_instruction}
+{reference_instruction}
+Animation description: {user_prompt}

@@ -1,7 +1,5 @@
 {
-  "target_size": [32, 32],
   "workdir": "workdir",
-  "palette": [  ],
   "preprocess": {
     "pad": 2,
     "min_size": 16,

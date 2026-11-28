@@ -24,6 +24,7 @@ workdir/
 .env.*
 *.log
 config.local.json
+profile.json
 
 # IDEs & OS files
 .idea/

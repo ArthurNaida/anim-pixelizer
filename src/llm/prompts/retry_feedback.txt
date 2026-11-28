@@ -1,0 +1,3 @@
+RETRY FEEDBACK FROM PREVIOUS ATTEMPT:
+{feedback}
+Fix this issue strictly. Ensure the output contains exactly {frame_count} distinct frames in a clean {columns}x{rows} grid on a pure white (#FFFFFF) background with clear separation between frames.

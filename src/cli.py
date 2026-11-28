@@ -7,12 +7,21 @@ from pathlib import Path
 import sys
 
 from fixer import run_fixer
-from llm import generate_frames
+from llm.engine import generate_sprite_sheet
+from llm.layout import calculate_sheet_layout
+from llm.profile import (
+    DEFAULT_PROFILE_PATH,
+    UserProfile,
+    collect_runtime_inputs,
+    load_profile,
+)
+from llm.prompt_builder import build_sprite_sheet_prompt, extract_palette_hex_from_png
 from postprocess import run_postprocess
-from preprocess import PreprocessOptions, slice_sheet
+from preprocess import FrameCountMismatchError, PreprocessOptions, slice_sheet
 from review import review_batch
 
 
+logger = logging.getLogger(__name__)
 DEFAULT_CONFIG_PATH = Path("config.json")
 STAGE_NAMES = ("llm", "preprocess", "fixer", "postprocess", "review")
 
@@ -57,6 +66,26 @@ def resolve_output_paths(
     out_dir.mkdir(parents=True, exist_ok=True)
     return [out_dir / f"{inp.stem}{suffix}.png" for inp in inputs]
 
+
+def _sync_profile_to_cfg(cfg: dict, profile: UserProfile) -> None:
+    """Propagate user profile settings (size, palette .png, frame count) into runtime config."""
+    target_size = profile.normalized_target_size()
+    if target_size is not None and not cfg.get("target_size"):
+        cfg["target_size"] = [target_size[0], target_size[1]]
+
+    if profile.palette_png:
+        fixer_cfg = cfg.setdefault("fixer", {})
+        if not fixer_cfg.get("palette_image"):
+            fixer_cfg["palette_image"] = profile.palette_png
+        if not cfg.get("palette"):
+            cfg["palette"] = extract_palette_hex_from_png(profile.palette_png, max_colors=256)
+
+    if profile.frame_count is not None:
+        p_cfg = cfg.setdefault("preprocess", {})
+        if p_cfg.get("expected_frames") is None:
+            p_cfg["expected_frames"] = int(profile.frame_count)
+
+
 def _build_preprocess_options(cfg: dict) -> PreprocessOptions:
     """Build PreprocessOptions from config dictionary."""
     p_cfg = cfg.get("preprocess", {})
@@ -90,6 +119,99 @@ def _build_preprocess_options(cfg: dict) -> PreprocessOptions:
         bg_mode=str(p_cfg.get("bg_mode", "transparent")),
         solid_bg_color=str(p_cfg.get("solid_bg_color", "#000000")),
     )
+
+
+def execute_llm_single(
+    profile: UserProfile,
+    description: str,
+    output_dir: Path,
+    attempt: int = 1,
+    retry_feedback: str | None = None,
+) -> Path:
+    """Generate a single raw sprite sheet on white background using profile settings."""
+    target_size = profile.normalized_target_size()
+    if target_size is None:
+        raise ValueError("Target sprite size is not set in profile.")
+    if profile.frame_count is None or profile.frame_count <= 0:
+        raise ValueError("Frame count is not set in profile.")
+
+    layout = calculate_sheet_layout(
+        sprite_size=target_size,
+        frame_count=profile.frame_count,
+        columns=profile.columns,
+        rows=profile.rows,
+    )
+    ref_path = Path(profile.reference_path) if profile.reference_path else None
+    prompt_text = build_sprite_sheet_prompt(
+        user_prompt=description,
+        layout=layout,
+        palette_png=profile.palette_png,
+        has_reference=ref_path is not None,
+        retry_feedback=retry_feedback,
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sheet_path = output_dir / f"sheet_attempt_{attempt:02d}.png"
+    result = generate_sprite_sheet(
+        prompt_text=prompt_text,
+        output_path=sheet_path,
+        api_key=profile.api_key,
+        provider=profile.provider,
+        model=profile.model,
+        reference_path=ref_path,
+    )
+    print(f"[llm] generated sprite sheet -> {result.sheet_path}")
+    return result.sheet_path
+
+
+def execute_llm_with_preprocess(
+    profile: UserProfile,
+    description: str,
+    cfg: dict,
+    workdir: Path,
+    max_retries: int = 3,
+) -> tuple[Path, list[Path]]:
+    """
+    Run LLM generation followed by preprocess validation, automatically retrying
+    with validation feedback on FrameCountMismatchError.
+    """
+    llm_dir = workdir / "llm"
+    pre_dir = workdir / "preprocess"
+    feedback: str | None = None
+
+    for attempt in range(1, max_retries + 1):
+        logger.info("LLM + preprocess attempt %d/%d", attempt, max_retries)
+        sheet_path = execute_llm_single(
+            profile=profile,
+            description=description,
+            output_dir=llm_dir,
+            attempt=attempt,
+            retry_feedback=feedback,
+        )
+        try:
+            frames = execute_preprocess([sheet_path], pre_dir, cfg, workdir)
+            logger.info(
+                "Preprocess succeeded on attempt %d/%d (%d frames)",
+                attempt,
+                max_retries,
+                len(frames),
+            )
+            return sheet_path, frames
+        except FrameCountMismatchError as exc:
+            feedback = str(exc)
+            logger.warning(
+                "Attempt %d/%d failed frame validation: %s",
+                attempt,
+                max_retries,
+                feedback,
+            )
+            if attempt >= max_retries:
+                raise RuntimeError(
+                    f"Failed to generate valid frame count after {max_retries} attempts: {feedback}"
+                ) from exc
+
+    raise RuntimeError("Unexpected exit from LLM retry loop.")
+
 
 def execute_preprocess(inputs: list[Path], output: Path | None, cfg: dict, workdir: Path) -> list[Path]:
     """Validate, slice sprite sheets into frames, and apply background rules."""
@@ -155,6 +277,35 @@ def execute_postprocess(inputs: list[Path], output: Path | None, cfg: dict, work
         print(f"[postprocess] {inp} -> {res}")
         results.append(res)
     return results
+
+
+def _parse_size_str(raw: str) -> tuple[int, int]:
+    """Parse '32x32' or '64x64' string into (width, height)."""
+    cleaned = raw.strip().lower().replace("x", " ").replace(",", " ")
+    parts = [p for p in cleaned.split() if p]
+    if len(parts) != 2 or not all(p.isdigit() and int(p) > 0 for p in parts):
+        raise argparse.ArgumentTypeError(f"Invalid sprite size '{raw}'. Expected format like 32x32 or 64x64.")
+    return (int(parts[0]), int(parts[1]))
+
+
+def _add_llm_override_args(parser: argparse.ArgumentParser) -> None:
+    """Attach CLI override flags for LLM generation and profile fields."""
+    parser.add_argument("--api-key", type=str, default=None, help="AI API key (saved to profile.json)")
+    parser.add_argument("--model", type=str, default=None, help="Image model name (e.g. gemini-2.5-flash-image)")
+    parser.add_argument("--sprite-size", type=_parse_size_str, default=None, help="Sprite size like 32x32 or 64x64")
+    parser.add_argument("--palette-png", type=str, default=None, help="Path to .png palette file")
+    parser.add_argument("-r", "--ref", type=str, default=None, help="Path to reference sprite")
+    parser.add_argument("-n", "--frames", type=int, default=None, help="Number of frames to generate")
+    parser.add_argument("--columns", type=int, default=None, help="Grid columns for sprite sheet")
+    parser.add_argument("--rows", type=int, default=None, help="Grid rows for sprite sheet")
+    parser.add_argument("-p", "--prompt", type=str, default=None, help="Animation description prompt")
+    parser.add_argument(
+        "--max-llm-retries",
+        type=int,
+        default=3,
+        help="Max automatic LLM retries on frame count mismatch (default: 3)",
+    )
+
 
 def _add_preprocess_override_args(parser: argparse.ArgumentParser) -> None:
     """Attach CLI override flags for preprocess stage."""
@@ -224,7 +375,7 @@ def _add_fixer_override_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Extra argument passed to fixer (can be specified multiple times)",
     )
-    parser.add_argument("--palette-image", type=str, default=None, help="Path to palette image for remap")
+    parser.add_argument("--palette-image", type=str, default=None, help="Path to .png palette image for remap")
     parser.add_argument("--post-cmd", action="store_true", help="Enable fixer post_command")
     parser.add_argument("--no-post-cmd", action="store_true", help="Disable fixer post_command")
     parser.add_argument(
@@ -265,6 +416,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to config.json (default: ./config.json)",
     )
     parser.add_argument(
+        "--profile",
+        type=Path,
+        default=DEFAULT_PROFILE_PATH,
+        help="Path to profile.json (default: ./profile.json)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -280,12 +437,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # llm stage (stub)
-    p_llm = subparsers.add_parser("llm", help="Generate raw sprite sheet/frames via LLM (stub)")
-    p_llm.add_argument("-r", "--ref", type=Path, default=None, help="Reference sprite path")
-    p_llm.add_argument("-p", "--prompt", type=str, required=True, help="Animation prompt")
+    # llm stage
+    p_llm = subparsers.add_parser("llm", help="Generate raw sprite sheet via LLM on white background")
     p_llm.add_argument("-o", "--output", type=Path, default=None, help="Output directory")
-    p_llm.add_argument("-n", "--frames", type=int, default=4, help="Number of frames")
+    _add_llm_override_args(p_llm)
 
     # preprocess stage
     p_pre = subparsers.add_parser("preprocess", help="Validate, slice sprite sheets, and process background")
@@ -312,20 +467,44 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run stage chain
     p_run = subparsers.add_parser("run", help="Run pipeline stages for file or directory")
-    p_run.add_argument("input", type=Path, help="Input file or directory")
+    p_run.add_argument("input", type=Path, nargs="?", default=None, help="Input file or directory (optional for --from llm)")
     p_run.add_argument(
         "--from",
         dest="from_stage",
         type=str,
-        choices=["preprocess", "fixer", "postprocess"],
-        default="fixer",
-        help="Starting stage (default: fixer)",
+        choices=["llm", "preprocess", "fixer", "postprocess"],
+        default="llm",
+        help="Starting stage (default: llm)",
     )
+    p_run.add_argument("--postprocess", dest="use_postprocess", action="store_true", default=None, help="Enable optional postprocess stage")
+    p_run.add_argument("--no-postprocess", dest="use_postprocess", action="store_false", help="Skip optional postprocess stage")
     p_run.add_argument("--no-review", action="store_true", help="Skip interactive review stage")
+    _add_llm_override_args(p_run)
     _add_preprocess_override_args(p_run)
     _add_fixer_override_args(p_run)
 
     return parser
+
+
+def _prepare_profile_and_prompt(args: argparse.Namespace, profile_path: Path) -> tuple[UserProfile, str]:
+    """Load profile.json, apply CLI overrides, prompt missing inputs, and persist."""
+    profile = load_profile(profile_path)
+    if getattr(args, "model", None):
+        profile.model = args.model.strip()
+
+    return collect_runtime_inputs(
+        profile=profile,
+        profile_path=profile_path,
+        cli_api_key=getattr(args, "api_key", None),
+        cli_size=getattr(args, "sprite_size", None),
+        cli_palette_png=getattr(args, "palette_png", None),
+        cli_reference_path=getattr(args, "ref", None),
+        cli_frame_count=getattr(args, "frames", None),
+        cli_columns=getattr(args, "columns", None),
+        cli_rows=getattr(args, "rows", None),
+        cli_prompt=getattr(args, "prompt", None),
+        persist=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -338,17 +517,22 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cfg = load_config(args.config)
+    profile = load_profile(args.profile)
+    _sync_profile_to_cfg(cfg, profile)
+
     workdir = args.workdir if args.workdir is not None else Path(cfg.get("workdir", "workdir"))
     _apply_preprocess_overrides(cfg, args)
     _apply_fixer_overrides(cfg, args)
 
     if args.command == "llm":
+        profile, description = _prepare_profile_and_prompt(args, args.profile)
+        _sync_profile_to_cfg(cfg, profile)
         out_dir = args.output or (workdir / "llm")
-        generate_frames(
-            reference_path=args.ref,
-            prompt=args.prompt,
+        execute_llm_single(
+            profile=profile,
+            description=description,
             output_dir=out_dir,
-            frame_count=args.frames,
+            attempt=1,
         )
         return 0
 
@@ -384,46 +568,97 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
-        raw_inputs = collect_images(args.input)
+        use_postprocess = (
+            args.use_postprocess
+            if getattr(args, "use_postprocess", None) is not None
+            else profile.enable_postprocess
+        )
         source_by_stem: dict[str, Path] = {}
+        active_profile = profile
+        active_description: str | None = None
 
-        if args.from_stage == "preprocess":
-            frames = execute_preprocess(raw_inputs, None, cfg, workdir)
+        if args.from_stage == "llm":
+            active_profile, active_description = _prepare_profile_and_prompt(args, args.profile)
+            _sync_profile_to_cfg(cfg, active_profile)
+            _apply_preprocess_overrides(cfg, args)
+            _apply_fixer_overrides(cfg, args)
+
+            _, frames = execute_llm_with_preprocess(
+                profile=active_profile,
+                description=active_description,
+                cfg=cfg,
+                workdir=workdir,
+                max_retries=args.max_llm_retries,
+            )
             for fr in frames:
                 source_by_stem[fr.stem] = fr
             fixed = execute_fixer(frames, None, cfg, workdir)
             for fr, fx in zip(frames, fixed):
                 source_by_stem[fx.stem] = source_by_stem[fr.stem]
-            cleaned = execute_postprocess(fixed, None, cfg, workdir)
-            for fx, cl in zip(fixed, cleaned):
-                source_by_stem[cl.stem] = source_by_stem[fx.stem]
-        elif args.from_stage == "fixer":
-            fixed = execute_fixer(raw_inputs, None, cfg, workdir)
-            for orig, fx in zip(raw_inputs, fixed):
-                source_by_stem[fx.stem] = orig
-            cleaned = execute_postprocess(fixed, None, cfg, workdir)
-            for fx, cl in zip(fixed, cleaned):
-                source_by_stem[cl.stem] = source_by_stem[fx.stem]
+            final_frames = execute_postprocess(fixed, None, cfg, workdir) if use_postprocess else fixed
+            if use_postprocess:
+                for fx, cl in zip(fixed, final_frames):
+                    source_by_stem[cl.stem] = source_by_stem[fx.stem]
         else:
-            for orig in raw_inputs:
-                source_by_stem[orig.stem] = orig
-            cleaned = execute_postprocess(raw_inputs, None, cfg, workdir)
-            for orig, cl in zip(raw_inputs, cleaned):
-                source_by_stem[cl.stem] = orig
+            if args.input is None:
+                parser.error(f"argument input is required when --from {args.from_stage}")
+            raw_inputs = collect_images(args.input)
+
+            if args.from_stage == "preprocess":
+                frames = execute_preprocess(raw_inputs, None, cfg, workdir)
+                for fr in frames:
+                    source_by_stem[fr.stem] = fr
+                fixed = execute_fixer(frames, None, cfg, workdir)
+                for fr, fx in zip(frames, fixed):
+                    source_by_stem[fx.stem] = source_by_stem[fr.stem]
+                final_frames = execute_postprocess(fixed, None, cfg, workdir) if use_postprocess else fixed
+                if use_postprocess:
+                    for fx, cl in zip(fixed, final_frames):
+                        source_by_stem[cl.stem] = source_by_stem[fx.stem]
+            elif args.from_stage == "fixer":
+                fixed = execute_fixer(raw_inputs, None, cfg, workdir)
+                for orig, fx in zip(raw_inputs, fixed):
+                    source_by_stem[fx.stem] = orig
+                final_frames = execute_postprocess(fixed, None, cfg, workdir) if use_postprocess else fixed
+                if use_postprocess:
+                    for fx, cl in zip(fixed, final_frames):
+                        source_by_stem[cl.stem] = source_by_stem[fx.stem]
+            else:
+                for orig in raw_inputs:
+                    source_by_stem[orig.stem] = orig
+                final_frames = execute_postprocess(raw_inputs, None, cfg, workdir)
+                for orig, cl in zip(raw_inputs, final_frames):
+                    source_by_stem[cl.stem] = orig
 
         if args.no_review:
             return 0
 
-        def rework(step: int, current_clean_path: Path) -> Path:
-            # Map legacy numeric choice (2 -> fixer, 3 -> postprocess) cleanly.
-            orig = source_by_stem.get(current_clean_path.stem, current_clean_path)
+        def rework(step: int, current_path: Path) -> Path:
+            orig = source_by_stem.get(current_path.stem, current_path)
             if step == 1:
-                raise NotImplementedError("Stage 'llm' is not implemented yet.")
+                if active_description is None:
+                    raise RuntimeError("Stage 'llm' rework is only available when run started with --from llm.")
+                _, new_frames = execute_llm_with_preprocess(
+                    profile=active_profile,
+                    description=active_description,
+                    cfg=cfg,
+                    workdir=workdir,
+                    max_retries=args.max_llm_retries,
+                )
+                new_fixed = execute_fixer(new_frames, None, cfg, workdir)
+                new_final = (
+                    execute_postprocess(new_fixed, None, cfg, workdir)
+                    if use_postprocess
+                    else new_fixed
+                )
+                for fr, fn in zip(new_frames, new_final):
+                    source_by_stem[fn.stem] = fr
+                return new_final[0]
             if step == 2:
                 fx = execute_fixer([orig], None, cfg, workdir)[0]
-                cl = execute_postprocess([fx], None, cfg, workdir)[0]
-                source_by_stem[cl.stem] = orig
-                return cl
+                out = execute_postprocess([fx], None, cfg, workdir)[0] if use_postprocess else fx
+                source_by_stem[out.stem] = orig
+                return out
             if step == 3:
                 target_in = workdir / "fixer" / f"{orig.stem}_fixed.png"
                 if not target_in.exists():
@@ -431,17 +666,24 @@ def main(argv: list[str] | None = None) -> int:
                 cl = execute_postprocess([target_in], None, cfg, workdir)[0]
                 source_by_stem[cl.stem] = orig
                 return cl
-            return current_clean_path
+            return current_path
+
+        steps: list[int] = []
+        if args.from_stage == "llm":
+            steps.append(1)
+        steps.append(2)
+        if use_postprocess:
+            steps.append(3)
 
         rev_cfg = cfg.get("review", {})
         approved = review_batch(
-            image_paths=cleaned,
+            image_paths=final_frames,
             rework_callback=rework,
             viewer_cmd=rev_cfg.get("viewer_cmd", ["xdg-open"]),
             wait_for_close=rev_cfg.get("wait_for_close", True),
-            available_steps=(2, 3),
+            available_steps=tuple(steps),
         )
-        print(f"\nDone. Approved frames: {len(approved)}/{len(cleaned)}")
+        print(f"\nDone. Approved frames: {len(approved)}/{len(final_frames)}")
         return 0
 
     return 1
