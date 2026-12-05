@@ -75,8 +75,7 @@ def _sync_profile_to_cfg(cfg: dict, profile: UserProfile) -> None:
 
     if profile.palette_png:
         fixer_cfg = cfg.setdefault("fixer", {})
-        if not fixer_cfg.get("palette_image"):
-            fixer_cfg["palette_image"] = profile.palette_png
+        fixer_cfg["palette_image"] = profile.palette_png
         if not cfg.get("palette"):
             cfg["palette"] = extract_palette_hex_from_png(profile.palette_png, max_colors=256)
 
@@ -249,6 +248,7 @@ def execute_fixer(inputs: list[Path], output: Path | None, cfg: dict, workdir: P
             target_size=target_size,
             resize_to_target=fixer_cfg.get("resize_to_target", False),
             fallback_nearest_resize=fixer_cfg.get("fallback_nearest_resize", True),
+            no_palette_remap=bool(fixer_cfg.get("no_palette_remap", False)),
         )
         print(f"[fixer] {inp} -> {res}")
         results.append(res)
@@ -383,6 +383,11 @@ def _add_fixer_override_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Force nearest-neighbor resize to target_size after fixer",
     )
+    parser.add_argument(
+        "--no-palette-remap",
+        action="store_true",
+        help="Skip automatic ImageMagick palette remap in fixer stage",
+    )
 
 
 def _apply_fixer_overrides(cfg: dict, args: argparse.Namespace) -> None:
@@ -400,6 +405,8 @@ def _apply_fixer_overrides(cfg: dict, args: argparse.Namespace) -> None:
         fixer_cfg["enable_post_command"] = False
     if getattr(args, "resize_to_target", False):
         fixer_cfg["resize_to_target"] = True
+    if getattr(args, "no_palette_remap", False):
+        fixer_cfg["no_palette_remap"] = True
 
 
 def build_parser() -> argparse.ArgumentParser:
